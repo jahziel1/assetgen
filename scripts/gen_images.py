@@ -10,6 +10,8 @@ Entrada (JSON o YAML):
   prompts:              # mapa nombre -> texto, o lista de {name, prompt, variants, seeds, size, style_suffix}
     soldado: "a roman legionary soldier ..."
     escorpion: {prompt: "a giant desert scorpion", variants: 4, size: "1024x1024"}
+    dragon_px: {prompt: "Pixel Art, PixArFK, a dragon", lora: {repo: "artificialguybr/PIXELART-REDMOND-QWENIMAGE",
+                file: "[Qwen.Image]PixelArt_Redmond.safetensors", scale: 1.0}}   # LoRA de estilo opcional por prompt
 Salida: DIR/<nombre>_v<i>.png y DIR/stats.json (carga, segundos por imagen, VRAM pico).
 
 Limite de RAM del cgroup (~50 GB): enable_model_cpu_offload (57 GB en RAM) muere por OOM. Carga por etapas:
@@ -49,7 +51,7 @@ raw = cfg["prompts"]
 if isinstance(raw, dict):
     raw = [{"name": k, **(v if isinstance(v, dict) else {"prompt": v})} for k, v in raw.items()]
 only = set(args.only.split(",")) if args.only else None
-jobs = []  # (name, variante, seed, ancho, alto, texto)
+jobs = []  # (name, variante, seed, ancho, alto, texto, lora)
 for it in raw:
     name = it["name"]
     if only and name not in only: continue
@@ -62,7 +64,7 @@ for it in raw:
     assert w % 16 == 0 and h % 16 == 0, f"{name}: la resolucion debe ser multiplo de 16 ({w}x{h})"
     text = it["prompt"] + it.get("style_suffix", g_suffix)
     for i in range(nvar):
-        jobs.append((name, i + 1, seeds[i], w, h, text))
+        jobs.append((name, i + 1, seeds[i], w, h, text, it.get("lora") or None))
 os.makedirs(args.out, exist_ok=True)
 todo = [j for j in jobs if args.force or not os.path.exists(f"{args.out}/{j[0]}_v{j[1]}.png")]
 if not todo:
@@ -106,19 +108,46 @@ pipe.vae.to("cuda"); pipe.vae.enable_tiling()
 torch.cuda.synchronize(); load = time.time() - t0
 print(f"fase2 {time.time()-t1:.1f}s (carga total {load:.1f}s) modo={MODE} pasos={STEPS}", flush=True)
 
+def lora_clave(l):
+    return None if not l else (l["repo"], l.get("file"), float(l.get("scale", 1.0)))
+
+
+def cargar_lora(pipe, clave):
+    """Carga un LoRA de estilo encima (Lightning ya va fusionado). Devuelve info para stats; si falla, sigue sin LoRA."""
+    repo, fn, sc = clave
+    try:
+        pipe.load_lora_weights(repo, weight_name=fn, adapter_name="estilo")
+        pipe.set_adapters(["estilo"], adapter_weights=[sc])
+        n = sum(1 for k, _ in pipe.transformer.named_modules() if k.endswith("lora_A"))
+        print(f"lora {repo} escala={sc} modulos={n}", flush=True)
+        return dict(repo=repo, file=fn, scale=sc, modulos=n)
+    except Exception as e:
+        print(f"AVISO: el LoRA {repo} no cargo ({e}); se genera sin LoRA", flush=True)
+        return dict(repo=repo, file=fn, scale=sc, error=str(e)[:300])
+
+
 stats = []
-for name, v, seed, w, h, text in todo:
-    pe, pm = emb[(name, text)]
-    a = dict(prompt_embeds=pe.cuda(), prompt_embeds_mask=pm.cuda() if pm is not None else None)
-    if neg:
-        a.update(negative_prompt_embeds=neg[0].cuda(), negative_prompt_embeds_mask=neg[1].cuda() if neg[1] is not None else None)
-    torch.cuda.reset_peak_memory_stats(); torch.cuda.synchronize(); t = time.time()
-    img = pipe(**a, width=w, height=h, num_inference_steps=STEPS, true_cfg_scale=CFG,
-               generator=torch.Generator("cuda").manual_seed(seed)).images[0]
-    torch.cuda.synchronize(); dt = time.time() - t
-    f = f"{args.out}/{name}_v{v}.png"; img.save(f)
-    r = dict(name=f"{name}_v{v}", seed=seed, steps=STEPS, width=w, height=h, seconds=round(dt, 2),
-             vram_peak_gb=round(torch.cuda.max_memory_allocated() / 2**30, 2), file=os.path.basename(f))
-    print(json.dumps(r), flush=True); stats.append(r)
-    json.dump(dict(mode=MODE, steps=STEPS, true_cfg_scale=CFG, load_seconds=round(load, 1), images=stats),
-              open(f"{args.out}/stats.json", "w"), indent=1)
+grupos = {}
+for j in todo:
+    grupos.setdefault(lora_clave(j[6]), []).append(j)
+for clave in sorted(grupos, key=lambda c: (c is not None, str(c))):     # primero los que van sin LoRA
+    info = cargar_lora(pipe, clave) if clave else None
+    for name, v, seed, w, h, text, _ in grupos[clave]:
+        pe, pm = emb[(name, text)]
+        a = dict(prompt_embeds=pe.cuda(), prompt_embeds_mask=pm.cuda() if pm is not None else None)
+        if neg:
+            a.update(negative_prompt_embeds=neg[0].cuda(), negative_prompt_embeds_mask=neg[1].cuda() if neg[1] is not None else None)
+        torch.cuda.reset_peak_memory_stats(); torch.cuda.synchronize(); t = time.time()
+        img = pipe(**a, width=w, height=h, num_inference_steps=STEPS, true_cfg_scale=CFG,
+                   generator=torch.Generator("cuda").manual_seed(seed)).images[0]
+        torch.cuda.synchronize(); dt = time.time() - t
+        f = f"{args.out}/{name}_v{v}.png"; img.save(f)
+        r = dict(name=f"{name}_v{v}", seed=seed, steps=STEPS, width=w, height=h, seconds=round(dt, 2),
+                 vram_peak_gb=round(torch.cuda.max_memory_allocated() / 2**30, 2), file=os.path.basename(f))
+        if info:
+            r["lora"] = info
+        print(json.dumps(r), flush=True); stats.append(r)
+        json.dump(dict(mode=MODE, steps=STEPS, true_cfg_scale=CFG, load_seconds=round(load, 1), images=stats),
+                  open(f"{args.out}/stats.json", "w"), indent=1)
+    if info and "error" not in info:
+        pipe.unload_lora_weights()     # quita solo el LoRA de estilo: Lightning ya esta fusionado en los pesos

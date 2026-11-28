@@ -1,4 +1,4 @@
-"""assetgen: comando unico. Subcomandos: imagenes, construir, remaster, 3d, rig, estado, gasto, limpiar."""
+"""assetgen: comando unico. Subcomandos: imagenes, construir, remaster, editar, sprites, 3d, rig, estado, gasto, limpiar."""
 import argparse, glob, json, os, shutil, sys, tempfile, time
 
 from . import runpod as rp
@@ -7,6 +7,8 @@ from .sesion import Sesion, Abortado, log
 from . import globalcfg
 from .pipeline import cmd_imagenes, cmd_construir
 from .remaster import cmd_remaster
+from .editar import cmd_editar
+from .sprites import cmd_sprites
 from .comun import _candidatas, _estimar, _revisar_presupuesto
 
 RAIZ_REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
@@ -396,6 +398,18 @@ def main(argv=None):
     pk.add_argument("--variantes", type=int, default=4, help="variantes (semillas distintas), def. 4")
     pk.add_argument("--salida", required=True, help="carpeta de salida (v<n>_frente|lado|espalda.png, hoja_concepto.jpg, concepto.yaml, seleccion.yaml)")
     comunes(pk, con_out=False); pk.set_defaults(fn=cmd_remaster)
+
+    pe = sub.add_parser("editar", help="plan de edicion multi-imagen con Qwen-Image-Edit-2511 en un pod (p. ej. redibujar poses clave de sprites)")
+    pe.add_argument("--plan", required=True, help="plan.json (formato de scripts/gen_concepto.py: width/height/steps/lora/jobs con imagenes {ref})")
+    pe.add_argument("--entrada", required=True, help="carpeta base de las rutas 'ref' del plan")
+    comunes(pe); pe.set_defaults(fn=cmd_editar)
+
+    psp = sub.add_parser("sprites", help="GLB riggeado -> hojas de sprites pixel art isometricos (8 dir.) + demo Godot: etapas preparar|guias|redibujar|ensamblar|todo (ver `assetgen sprites -h`)")
+    psp.add_argument("etapa", choices=["preparar", "guias", "redibujar", "ensamblar", "espejo", "todo"], help="etapa a correr (todo = todas en orden; nivel base: sin guias ni redibujo; espejo = solo el chequeo de simetria)")
+    psp.add_argument("--config", required=True, help="sprites.yaml del personaje (ver ejemplos/sprites_boss.yaml); sus rutas son relativas al propio yaml")
+    psp.add_argument("--out", help="carpeta de salida (def.: `salida:` del yaml)")
+    psp.add_argument("--forzar-redibujo", action="store_true", help="repetir tambien las imagenes ya redibujadas en el pod (cuestan); --forzar solo rehace lo local")
+    comunes(psp, con_out=False); psp.set_defaults(fn=cmd_sprites)
 
     sub.add_parser("gasto", help="gasto del mes (todos los proyectos) y tope mensual").set_defaults(fn=cmd_gasto)
     sub.add_parser("estado", help="pods de assetgen encendidos y gasto por hora").set_defaults(fn=cmd_estado)

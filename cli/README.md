@@ -267,3 +267,28 @@ assetgen remaster concepto --vistas analisis/ [--referencias ref1.png ref2.png] 
   lleva una fila inicial "B" con el concepto base. Brazos pedidos a ~45 grados. **Limitacion medida**: con 3 recortes de detalle el frente copio la composicion de
   las referencias en las 4 variantes (ver reporte de la ronda 3); si pasa, probar 1 sola referencia, o solo texto, o una por pasada.
 - Pruebas sin GPU: `cli/tests/test_concepto.py`.
+
+## `assetgen sprites`: GLB riggeado -> hojas de sprites pixel art isometricos + demo Godot
+
+Convierte un personaje 3D con rig (salida de `assetgen construir`) en sprites 2:1 de 8 direcciones con paleta unica y una demo en Godot 4.
+Un yaml por personaje (ejemplo: `ejemplos/sprites_boss.yaml`; rutas relativas al propio yaml). Necesita Blender (ver `globalcfg`); lo que no usa `bpy` corre con
+el Python que trae Blender (tiene numpy) o con `python:` / `ASSETGEN_PYTHON`.
+
+```bash
+assetgen sprites todo       --config sprites.yaml          # preparar -> guias -> redibujar (pod) -> ensamblar
+assetgen sprites preparar   --config sprites.yaml          # local: simplificar -> secundario -> acciones extra -> render por accion -> render comun -> base dibujada
+assetgen sprites guias      --config sprites.yaml          # chequeo de simetria + guias de profundidad (solo direcciones reales) + planes de redibujo
+assetgen sprites redibujar  --config sprites.yaml --dry-run --presupuesto 3    # `assetgen editar` con los planes; sin --dry-run enciende el pod
+assetgen sprites ensamblar  --config sprites.yaml          # paleta -> rampas comunes -> color por zona -> pies 3D -> colocacion -> hojas (espejo) -> Godot
+```
+
+- **Niveles** (`nivel:`): `jefe` = poses clave redibujadas con Qwen-Image-Edit-2511 (concepto + guia de profundidad + ancla; ~$0.01 por imagen en una A6000: 130
+  imagenes con espejo, 208 sin el); `base` = solo automatico (render + base dibujada + export), $0 de GPU y sin `guias`/`redibujar`.
+- **Espejo** (`espejo: auto|si|no`, tambien por accion): con espejo se redibujan 5 direcciones (s, se, e, ne, n) y se voltea w<-e, sw<-se, nw<-ne. `auto` compara el render 3D de
+  cada direccion espejada con la real volteada (silueta y zonas de color; umbrales en `espejo_umbral`) y decide 5 u 8; `assetgen sprites espejo` solo muestra el chequeo.
+  Un personaje con la cola enroscada a un lado, un arma o un escudo asimetrico sale NO simetrico.
+- **Salidas** en `<salida>/`: `blend/`, `render/<accion>/` y `render/comun/`, `hojas_base/`, `guias/<accion>/`, `layout.json` (unico lugar con las acciones, rutas y direcciones
+  reales), `plan/`, `redibujo/crudo/` (`<accion>_<dir>_<k>_qp.png`), `ensamble/`, `hojas/` (sheets.json con `pivote`, `pivote_suelo`, `duracion` por frame), `godot/`, `tiempos.json`, `logs/`.
+- No rehace lo que ya existe: `--forzar` repite lo local; `--forzar-redibujo` tambien las imagenes del pod. `redibujos_previos:` importa redibujos ya hechos.
+- Scripts (en `blender/pixelart/`): `redibujo_post.py`, `rampas_comunes.py`, `pies_3d.py`, `colocacion.py`, `armar_hojas.py`, `chequeo_espejo.py`, `plan_redibujo.py`, `_layout.py`.
+- Pruebas sin Blender ni GPU: `cli/tests/test_sprites.py`.

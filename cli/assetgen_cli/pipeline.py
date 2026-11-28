@@ -3,7 +3,7 @@ import argparse, glob, json, os, shutil, subprocess, tempfile, time
 
 from . import globalcfg, runpod as rp, yamlmini
 from .comun import _candidatas, _revisar_presupuesto
-from .config import cargar, prompt_completo, modelo_imagen, modelo_3d, pose_de, tamano_imagen, PLANTILLAS
+from .config import cargar, prompt_completo, modelo_imagen, modelo_3d, pose_de, tamano_imagen, lora_imagen, PLANTILLAS
 from .glbinfo import glb_info
 from .presets import *
 from .sesion import Sesion, log
@@ -130,8 +130,18 @@ def cmd_imagenes(args):
         if m == "qwen" and a.get("pose") == "a":
             log(f"AVISO: '{a['nombre']}' pide pose: a pero qwen no tiene ControlNet; se usa solo el texto (A-pose en el prompt)")
         prompts[a["nombre"]] = {"prompt": prompt_completo(cfg, a), "variants": nvar, "modelo": m, "size": tamano_imagen(cfg, a, m), "pose": pose}
+        lora = lora_imagen(cfg, a, m)
+        if lora:
+            prompts[a["nombre"]]["lora"] = {k: lora[k] for k in ("repo", "file", "scale")}
+        if a.get("control"):      # imagen guia para el ControlNet Union de Z-Image (validado en config: solo zimage)
+            import base64
+            with open(a["control"], "rb") as f:
+                prompts[a["nombre"]]["control_b64"] = base64.b64encode(f.read()).decode("ascii")
+            if a.get("control_escala") is not None:
+                prompts[a["nombre"]]["cn_scale"] = float(a["control_escala"])
     for n, p in prompts.items():
-        log(f"prompt {n} [{p['modelo']} {p['size']} pose={p['pose']}]: {p['prompt']}")
+        extra = (f" lora={p['lora']['repo']}@{p['lora']['scale']}" if p.get("lora") else "") + (" +guia" if p.get("control_b64") else "")
+        log(f"prompt {n} [{p['modelo']} {p['size']} pose={p['pose']}{extra}]: {p['prompt']}")
     if pend:
         # imagen unificada: UN pod con todos los modelos (viejas: un pod por modelo)
         por_modelo = {}
@@ -140,7 +150,8 @@ def cmd_imagenes(args):
         grupos = agrupar_imagenes(por_modelo)
         if not args.dry_run:
             with open(os.path.join(out, "prompts.yaml"), "w") as f:
-                yaml.safe_dump({"seeds": cfg.get("seeds", [11, 222, 3333, 44444]), "variants": nvar, "prompts": prompts}, f,
+                legible = {n: {k: ("<imagen guia>" if k == "control_b64" else v) for k, v in p.items()} for n, p in prompts.items()}
+                yaml.safe_dump({"seeds": cfg.get("seeds", [11, 222, 3333, 44444]), "variants": nvar, "prompts": legible}, f,
                                allow_unicode=True, sort_keys=False)
         resultados = []
         for G in grupos:

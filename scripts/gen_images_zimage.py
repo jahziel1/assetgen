@@ -6,6 +6,9 @@ Entrada (JSON o YAML), igual que gen_images.py (style_suffix, size, variants, se
   pose: a        # genera un esqueleto OpenPose en pose A y lo usa con ControlNet (Fun-Controlnet-Union-2.1, 8 pasos); "libre" = sin ControlNet
   cn_scale: 0.8  # control_context_scale (0.65-1.0)
   arm_angle: 38  # apertura de los brazos de la pose A en grados
+  control_b64: "..."  # imagen guia propia (PNG en base64: bordes/canny, profundidad, pose...) para el ControlNet Union en vez de la pose A;
+                      # la escala sale de cn_scale. Sirve para "redibujar" un render 3D respetando su silueta y pose.
+  lora: {repo: "tarn59/pixel_art_style_lora_z_image_turbo", file: "pixel_art_style_z_image_turbo.safetensors", scale: 1.0}   # estilo opcional
 Sin `size`: 1536. Salida: DIR/<nombre>_v<i>.png y DIR/stats.json (carga, segundos por imagen, VRAM pico).
 Z-Image-Turbo: 9 pasos (8 forwards), guidance 0. Con ControlNet: 8 pasos. En A40: ~18 s a 1536; con ControlNet ~29 s; VRAM 30-39 GB."""
 import argparse, gc, json, math, os, sys, time
@@ -87,7 +90,7 @@ raw = cfg["prompts"]
 if isinstance(raw, dict):
     raw = [{"name": k, **(v if isinstance(v, dict) else {"prompt": v})} for k, v in raw.items()]
 only = set(args.only.split(",")) if args.only else None
-jobs = []  # (name, variante, seed, ancho, alto, texto, pose, cn_scale, arm_angle)
+jobs = []  # (name, variante, seed, ancho, alto, texto, pose, cn_scale, arm_angle, lora, control_b64)
 for it in raw:
     name = it["name"]
     if only and name not in only: continue
@@ -102,7 +105,8 @@ for it in raw:
     assert pose in ("a", "libre"), f"{name}: pose debe ser a|libre"
     text = it["prompt"] + it.get("style_suffix", g_suffix)
     for i in range(nvar):
-        jobs.append((name, i + 1, seeds[i], w, h, text, pose, float(it.get("cn_scale", args.cn_scale)), float(it.get("arm_angle", 38))))
+        jobs.append((name, i + 1, seeds[i], w, h, text, pose, float(it.get("cn_scale", args.cn_scale)), float(it.get("arm_angle", 38)),
+                     it.get("lora") or None, it.get("control_b64") or None))
 os.makedirs(args.out, exist_ok=True)
 todo = [j for j in jobs if args.force or not os.path.exists(f"{args.out}/{j[0]}_v{j[1]}.png")]
 if not todo:
@@ -113,24 +117,58 @@ t0 = time.time()
 stats = []; load = 0.0
 
 
+def lora_clave(l):
+    return None if not l else (l["repo"], l.get("file"), float(l.get("scale", 1.0)))
+
+
+def cargar_lora(pipe, clave):
+    """Carga un LoRA de estilo; devuelve info para stats. Si falla (p. ej. claves QKV no compatibles), sigue sin LoRA."""
+    repo, fn, sc = clave
+    try:
+        pipe.load_lora_weights(repo, weight_name=fn, adapter_name="estilo")
+        pipe.set_adapters(["estilo"], adapter_weights=[sc])
+        n = sum(1 for k, _ in pipe.transformer.named_modules() if k.endswith("lora_A"))
+        print(f"lora {repo} escala={sc} modulos={n}", flush=True)
+        return dict(repo=repo, file=fn, scale=sc, modulos=n)
+    except Exception as e:
+        print(f"AVISO: el LoRA {repo} no cargo ({e}); se genera sin LoRA", flush=True)
+        return dict(repo=repo, file=fn, scale=sc, error=str(e)[:300])
+
+
+def imagen_guia(b64):
+    import base64, io
+    from PIL import Image
+    return Image.open(io.BytesIO(base64.b64decode(b64))).convert("RGB")
+
+
 def correr(lista, pipe, steps, cn):
-    for name, v, seed, w, h, text, pose, sc, ang in lista:
-        kw = dict(prompt=text, height=h, width=w, num_inference_steps=steps, guidance_scale=0.0,
-                  generator=torch.Generator("cuda").manual_seed(seed))
-        if cn:
-            kw.update(control_image=pose_a(max(w, h), ang).resize((w, h)), controlnet_conditioning_scale=sc)
-        torch.cuda.reset_peak_memory_stats(); torch.cuda.synchronize(); t = time.time()
-        img = pipe(**kw).images[0]
-        torch.cuda.synchronize(); dt = time.time() - t
-        f = f"{args.out}/{name}_v{v}.png"; img.save(f)
-        r = dict(name=f"{name}_v{v}", seed=seed, steps=steps, width=w, height=h, pose=pose if cn else "libre", seconds=round(dt, 2),
-                 vram_peak_gb=round(torch.cuda.max_memory_allocated() / 2**30, 2), file=os.path.basename(f))
-        print(json.dumps(r), flush=True); stats.append(r)
-        json.dump(dict(mode="zimage-turbo", load_seconds=round(load, 1), images=stats), open(f"{args.out}/stats.json", "w"), indent=1)
+    grupos = {}
+    for j in lista:
+        grupos.setdefault(lora_clave(j[9]), []).append(j)
+    for clave in sorted(grupos, key=lambda c: (c is not None, str(c))):     # primero los que van sin LoRA
+        info = cargar_lora(pipe, clave) if clave else None
+        for name, v, seed, w, h, text, pose, sc, ang, _, ctrl in grupos[clave]:
+            kw = dict(prompt=text, height=h, width=w, num_inference_steps=steps, guidance_scale=0.0,
+                      generator=torch.Generator("cuda").manual_seed(seed))
+            if cn:
+                guia = imagen_guia(ctrl) if ctrl else pose_a(max(w, h), ang)
+                kw.update(control_image=guia.resize((w, h)), controlnet_conditioning_scale=sc)
+            torch.cuda.reset_peak_memory_stats(); torch.cuda.synchronize(); t = time.time()
+            img = pipe(**kw).images[0]
+            torch.cuda.synchronize(); dt = time.time() - t
+            f = f"{args.out}/{name}_v{v}.png"; img.save(f)
+            r = dict(name=f"{name}_v{v}", seed=seed, steps=steps, width=w, height=h, pose=("guia" if ctrl else pose) if cn else "libre", seconds=round(dt, 2),
+                     vram_peak_gb=round(torch.cuda.max_memory_allocated() / 2**30, 2), file=os.path.basename(f))
+            if info:
+                r["lora"] = info
+            print(json.dumps(r), flush=True); stats.append(r)
+            json.dump(dict(mode="zimage-turbo", load_seconds=round(load, 1), images=stats), open(f"{args.out}/stats.json", "w"), indent=1)
+        if info and "error" not in info:
+            pipe.unload_lora_weights()
 
 
-libres = [j for j in todo if j[6] == "libre"]
-poses = [j for j in todo if j[6] == "a"]
+libres = [j for j in todo if j[6] == "libre" and not j[10]]
+poses = [j for j in todo if j[6] == "a" or j[10]]
 if libres:
     from diffusers import ZImagePipeline
     tl = time.time()

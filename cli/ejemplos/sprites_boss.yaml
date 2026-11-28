@@ -1,0 +1,45 @@
+# Ejemplo de `assetgen sprites`: jefe "dragon guerrero" en pixel art isometrico 2:1, 8 direcciones, ~208 px de alto.
+# Reproduce el metodo de la prueba de concepto. Las rutas son RELATIVAS A ESTE YAML (no hay rutas fijas).
+#   assetgen sprites todo --config sprites_boss.yaml          # preparar -> guias -> redibujar (pod, ~$1.3-2) -> ensamblar
+#   assetgen sprites preparar --config sprites_boss.yaml      # solo local ($0): render automatico + base dibujada
+#   assetgen sprites redibujar --config sprites_boss.yaml --dry-run --presupuesto 3   # GPU candidatas y estimacion, sin encender nada
+personaje: boss
+nivel: jefe                      # jefe = redibujo con IA de las poses clave (Qwen-Image-Edit-2511 en un pod); base = solo automatico ($0 de GPU)
+salida: salida_boss              # carpeta de salida (tambien --out)
+modelo: modelos/dragon_boss.glb  # GLB riggeado de `assetgen construir`
+concepto: refs/concepto.png      # concepto en pixel art (LoRA pixelart): identidad y estilo de cada redibujo (solo nivel jefe)
+descripcion: "same armored dragon warrior design: large curved bone-colored horns, crimson scales, bone-white shoulder armor, golden muscular belly, big bat wings, spiked tail"
+# rampas: rampas_zona.json      # opcional: rampas de color por zona ya calculadas (si no, se calculan de todos los frames de todas las acciones)
+# paleta: paleta_boss.txt        # opcional (un hex por linea); sin ella se extrae de los redibujos con extraer_paleta.py (paleta_colores: 32)
+
+simplificar:                     # blender/pixelart/simplificar.py
+  metodo: decimate
+  zonas: 16                      # zonas de color semanticas (pase zn: color fijo por zona)
+  zonas_rig: true                # regiones (pierna, ala, cola...) desde el rig
+secundario:                      # secundario.py: alas/cola/faldones que el retarget no anima; `secundario: false` lo omite
+  renombrar: "Idle_Loop=reposo,Walk_Loop=caminar,Run_Loop=correr,Sword_Attack=golpe,Death=morir"   # nombres de accion = los de `acciones`
+  abrir_ala: -30
+  elevar_ala: 60
+acciones_extra: [garra, morir2]  # acciones propias (acciones_extra.py): zarpazo y muerte hacia delante; deben estar tambien en `acciones`
+
+render:                          # render_sprites.py (se aplica a cada accion y al render comun)
+  alto: 208
+  escala_desde: reposo
+  paso: 1
+
+# Una entrada por accion. poses_clave: N poses distintas elegidas solas | frames: lista explicita de frames de escena (+ duraciones en 1/fps).
+# k = px de guia por px de sprite. espejo: si = redibuja 5 direcciones (s, se, e, ne, n) y voltea w<-e, sw<-se, nw<-ne; no = 8 reales;
+# auto = chequeo de simetria del render 3D. pies: true | false | [frames] (pies estables del 3D; en la muerte solo los de pie).
+acciones:
+  reposo:  {poses_clave: 4, espejo: no}
+  caminar: {poses_clave: 6, espejo: no}
+  correr:  {poses_clave: 6, espejo: no}
+  garra:   {frames: [0, 8, 12, 14, 24], duraciones: [2, 3, 1, 4, 3], espejo: si, frase: "The character is attacking with a powerful downward claw swipe."}
+  morir2:  {frames: [0, 8, 16, 26, 44], duraciones: [3, 3, 3, 4, 16], espejo: si, pies: [0, 1], frase: "The character is collapsing and falling dead face down, wings spread."}
+espejo: auto                     # valor por defecto de las acciones sin `espejo`
+espejo_umbral: {silueta: 0.90, zonas: 0.85}
+ancla: caminar                   # accion cuyo 1er frame (por direccion) ancla el diseno de todas las demas
+
+redibujo: {semilla: 11, pasos: 8, lado: 1024}
+# redibujos_previos: redibujos_hechos/   # carpeta con <accion>_<dir>_<k>_qp.png ya hechos (se copian; no se vuelven a generar)
+godot: {nombre: BossDemo, vista: 640x360, escala: 2, demo_mover: true}
