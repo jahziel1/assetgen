@@ -1,0 +1,50 @@
+# Ejemplo de `assetgen sprites` con EQUIPO, ARMADURA MODULAR (capas de cuerpo), proporciones exageradas y colores fijos: jugador pixel art
+# isometrico 2:1, 8 direcciones, ~72 px de alto, nivel base ($0 de GPU). Las rutas son RELATIVAS A ESTE YAML.
+#   assetgen sprites todo --config sprites_equipo.yaml       # preparar -> ensamblar (Blender + Godot locales)
+#   assetgen sprites zonas --config sprites_equipo.yaml      # (tras preparar) lista las zonas de color: las claves de `colores_zona`
+#   assetgen sprites unir --config sprites_equipo.yaml --con otra_armadura.yaml    # mide el desajuste de las uniones al mezclar capas
+personaje: jugador
+nivel: base                      # equipo, capas_cuerpo, exagerar y colores_zona solo existen en nivel base
+salida: salida_jugador
+modelo: modelos/jugador.glb      # GLB riggeado de `assetgen construir` (humanoide con clips UAL1)
+simplificar: {metodo: decimate, zonas: 16, zonas_rig: true}
+secundario:
+  renombrar: "Idle_Loop=reposo,Walk_Loop=caminar,Run_Loop=correr,Sword_Attack=golpe,Death=morir"
+
+# CUERPO EN CAPAS: una hoja por region (el resto del cuerpo y el equipo de orden menor van como holdout). Orden de pila, de abajo arriba:
+# piernas < torso < brazos < cabeza < props (en el orden de `equipo`). Cortes: cabeza = del cuello hacia arriba; brazos = de la clavicula/hombro a los dedos;
+# piernas = de la cadera a los pies (el hueso raiz queda en el torso); torso = pelvis, columna y pecho. Sin esta clave el cuerpo sale en una sola hoja.
+capas_cuerpo: [cabeza, torso, brazos, piernas]
+
+# EQUIPO pegado a huesos (sigue cada clip). hueso: mano_r | mano_l | cabeza | nombre exacto de un hueso. offset (m, respecto a la cabeza del hueso) y rot (grados)
+# van en ejes del mundo con el rig en reposo (Z arriba, el personaje mira a -Y; +X = su izquierda); el origen del GLB es el agarre y su +Z la punta.
+# capa: true = hoja aparte por prop (apilable, intercambiable en Godot); capa: false = se renderiza junto con el cuerpo (enemigos). Con capas_cuerpo
+# todos los props van en capa. color: "#hex" = una sola zona de ese color (sin él, un color por material del GLB).
+equipo:
+  - {nombre: macana, glb: props/macana.glb, hueso: mano_r, offset: [0, -0.02, 0.02], rot: [0, 0, 0], escala: 0.9, capa: true}
+  - {nombre: escudo, glb: props/escudo.glb, hueso: mano_l, offset: [0, -0.04, 0], escala: 0.8, capa: true, color: "#8a5a2b"}
+
+# PROPORCIONES para que se lean a 64-80 px: escala de huesos en pose, igual en todos los frames (los pies no se mueven). `equipo` multiplica la escala de los props.
+exagerar: {cabeza: 1.25, manos: 1.1, equipo: 1.3}
+
+# COLORES FIJOS por zona: clave = id de zona | region (cabeza, tronco, brazo, pierna...) | nombre de prop ("escudo") o de zona de prop ("escudo.borde").
+# Cada color fijo anade hasta 4 tonos (sombra, base, luz, oscuro) a la paleta, asi que baja `paleta_colores` si necesitas ~32 colores en total.
+colores_zona:
+  cabeza: "#d98a2b"
+  "3": "#1a1218"
+paleta_colores: 24               # colores del k-means de la base dibujada (se suman los de colores_zona y los del equipo)
+
+# Para MEZCLAR armaduras de dos modelos con el mismo esqueleto, renderiza el segundo alineado con el primero (misma escala, pivote de mundo y frames):
+# render: {alto: 72, igual_que: ../otra_armadura/salida_otra/render/comun/meta.json}
+render:
+  alto: 72
+  escala_desde: reposo
+  paso: 1
+acciones:
+  reposo:  {poses_clave: 4}
+  caminar: {poses_clave: 6}
+  correr:  {poses_clave: 6}
+  golpe:   {poses_clave: 5}
+  morir:   {poses_clave: 5, pies: [0, 1]}
+espejo: no                       # con armas/escudo de un lado hay que usar las 8 direcciones reales
+godot: {nombre: JugadorDemo, vista: 960x540, escala: 2, demo_mover: true}   # 1-6 / F1-F6 rotan cada ranura entre los modelos (--hojas A=.. B=..)

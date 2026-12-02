@@ -280,6 +280,9 @@ assetgen sprites preparar   --config sprites.yaml          # local: simplificar 
 assetgen sprites guias      --config sprites.yaml          # chequeo de simetria + guias de profundidad (solo direcciones reales) + planes de redibujo
 assetgen sprites redibujar  --config sprites.yaml --dry-run --presupuesto 3    # `assetgen editar` con los planes; sin --dry-run enciende el pod
 assetgen sprites ensamblar  --config sprites.yaml          # paleta -> rampas comunes -> color por zona -> pies 3D -> colocacion -> hojas (espejo) -> Godot
+assetgen sprites zonas      --config sprites.yaml          # tras preparar: lista las zonas de color (claves de colores_zona)
+assetgen sprites unir       --config b.yaml --con a.yaml [--base c.yaml]   # desajuste en px de las uniones al mezclar capas de dos modelos (por indice de celda; --base = cuerpo completo debajo)
+assetgen sprites mezclar    --piezas cabeza=a.yaml,torso=b.yaml,brazos=a.yaml,piernas=c.yaml [--base c.yaml] --accion caminar --out mezcla.png   # vista previa de la mezcla
 ```
 
 - **Niveles** (`nivel:`): `jefe` = poses clave redibujadas con Qwen-Image-Edit-2511 (concepto + guia de profundidad + ancla; ~$0.01 por imagen en una A6000: 130
@@ -290,5 +293,90 @@ assetgen sprites ensamblar  --config sprites.yaml          # paleta -> rampas co
 - **Salidas** en `<salida>/`: `blend/`, `render/<accion>/` y `render/comun/`, `hojas_base/`, `guias/<accion>/`, `layout.json` (unico lugar con las acciones, rutas y direcciones
   reales), `plan/`, `redibujo/crudo/` (`<accion>_<dir>_<k>_qp.png`), `ensamble/`, `hojas/` (sheets.json con `pivote`, `pivote_suelo`, `duracion` por frame), `godot/`, `tiempos.json`, `logs/`.
 - No rehace lo que ya existe: `--forzar` repite lo local; `--forzar-redibujo` tambien las imagenes del pod. `redibujos_previos:` importa redibujos ya hechos.
+- Cada paso de Blender tiene un tope de 900 s; con la maquina cargada (p. ej. el render comun de ~18 acciones x 4 capas) se sube con la variable `ASSETGEN_TIMEOUT_BLENDER=<segundos>`.
+- **Cuadrupedos** (criaturas con `animales:`/`fuente:` en `assetgen.yaml`): `acciones_extra_script: acciones_cuadrupedo.py` + `acciones_extra_params` construyen acciones nuevas (nombres en espanol, saltos, agachados...)
+  a partir de poses de los clips de Quaternius (`copiar`, o `frames` + `poses: [{clip, frame, mezcla, mod}]`; `_global.mod` = exageracion igual en todos los frames con `rot`/`loc`/`esc` por hueso). Ejemplo: `mi_juego/sprites/perro_redibujo.yaml`. Con `secundario: false`.
 - Scripts (en `blender/pixelart/`): `redibujo_post.py`, `rampas_comunes.py`, `pies_3d.py`, `colocacion.py`, `armar_hojas.py`, `chequeo_espejo.py`, `plan_redibujo.py`, `_layout.py`.
-- Pruebas sin Blender ni GPU: `cli/tests/test_sprites.py`.
+- Pruebas sin Blender ni GPU: `cli/tests/test_sprites.py` y `cli/tests/test_sprites_equipo.py` (las de numpy corren con el python de Blender).
+
+### Equipo, armadura modular por capas, exagerar y colores fijos (`base`, $0 de GPU; en `jefe`: equipo sin capas, exagerar y colores_zona)
+
+Ejemplo completo: `ejemplos/sprites_equipo.yaml`. Todo se hace en Blender (`equipo.py`, `render_sprites.py`) y en el posproceso; ninguna clave necesita GPU ni `redibujar`.
+
+```yaml
+capas_cuerpo: [cabeza, torso, brazos, piernas]     # cuerpo en 4 hojas apilables (armadura modular)
+equipo:                                            # props GLB pegados a huesos: siguen cada clip
+  - {nombre: macana, glb: props/macana.glb, hueso: mano_r, offset: [0, -0.02, 0.02], rot: [0, 0, 0], escala: 0.9, capa: true}
+  - {nombre: escudo, glb: props/escudo.glb, hueso: mano_l, capa: true, color: "#8a5a2b"}
+exagerar: {cabeza: 1.25, manos: 1.1, equipo: 1.3}  # escala de huesos en pose, igual en todos los frames
+colores_zona: {cabeza: "#d98a2b", "3": "#1a1218"}   # rampa fija por zona; `assetgen sprites zonas` las lista
+paleta_colores: 24                                 # colores del k-means de la base dibujada (por personaje)
+simplificar: {zonas: 9, zonas_pintadas: true, zonas_colores: ["#7d7a8c", "#ece2cc"], suavizado: 0, bloque: 1}   # zonas = colores planos PINTADOS en la textura del modelo
+posproceso: {modo: fiel, fiel: {colores: 28, nitidez: 0.3, estabilizar: 0.7}}   # reduccion FIEL al dibujo de la IA (paleta comun, sin rampas por zona): `assetgen sprites ensamblar --posproceso fiel`; escribe en hojas_fiel/, no toca hojas/ ni godot/
+                                                   # (p. ej. con art/sprites/xolo_v2_modelo.py): exactas, sin k-means ni suavizado; sobreviven ojos y brasas de pocos vertices
+render: {igual_que: otro/salida/render/comun/meta.json}   # alinear con otro modelo para mezclar capas
+```
+
+- **`equipo`** (`equipo.py`): el GLB se importa, se hornea (offset, rot, escala) con el rig en reposo y se hace hijo del hueso. `hueso`: `mano_r`/`mano_l` (derecha/izquierda
+  del personaje; se deducen de la semantica del rig, no de los nombres: la palma es el primer hueso de la cadena del brazo que se ramifica en dedos), `cabeza`, o el
+  nombre exacto de un hueso. `offset` (m) y `rot` (grados) van en ejes del mundo con el rig en reposo (Z arriba, el personaje mira a -Y, +X = su izquierda); el origen del
+  GLB es el agarre y su +Z la punta. Cada material del GLB pasa a ser una zona de color (o una sola con `color`) y, como el cuerpo, se dibuja con rampa propia.
+  Los props son rigidos (se ignoran armature y pesos del GLB). `capa: false` = se renderiza con el cuerpo (enemigos como el jaguar con escudo y macana).
+- **Capas de equipo** (`capa: true`): una hoja por prop en `hojas_base/capa_<nombre>/` (mismos nombres de accion, filas, columnas, duraciones, celda y pivote). El cuerpo
+  sale en `hojas_base/` sin esos props. En el render, el cuerpo (y lo que va debajo en la pila) es *holdout* del prop: solo quedan sus pixeles visibles.
+- **Capas de cuerpo** (`capas_cuerpo`): el cuerpo se parte por pesos de hueso (`semantica_rig.py`: cada vertice a la region de su hueso de mas peso, cada cara a la mayoria de
+  sus vertices). Cortes: **cabeza** = del cuello arriba (hueso raiz de la cabeza y sus hijos, cuernos incluidos); **brazos** = de la clavicula/hombro a los dedos (no hay corte
+  en el codo); **piernas** = de la cadera a los pies (el hueso raiz queda en el torso: el corte esta en la cintura-cadera; los faldones van con las piernas);
+  **torso** = pelvis, columna y pecho (+ cola y alas). Regiones no pedidas se funden en el torso. Pila, de abajo arriba: piernas < torso < brazos < cabeza < props (orden del yaml).
+  Con `capas_cuerpo` todos los props van en capa. La hoja principal pasa a ser solo el personaje completo de referencia (`sheets.json` `capas_solo: true`).
+- **Holdout con orden de pila**: cada capa se renderiza con *holdout* solo de lo que va DEBAJO de ella (y de lo que no es capa). Asi el apilado reproduce el render completo y
+  cambiar una capa superior no deja huecos (sus pixeles siguen en las inferiores); solo una capa inferior que tapa a una superior (el torso sobre un brazo de atras, una
+  pierna sobre el torso) recorta a la superior: si cambias esa capa inferior por otra mas delgada puede asomar un hueco.
+- **Contorno por capa (sin doble contorno)**: cada capa se compone como imagen propia con la misma paleta y tablas de zonas (misma ramp de color), con sus lineas
+  interiores y su contorno de 1 px exterior, y se apila ENCIMA de las de orden menor. El contorno de la capa superior cubre el borde de la inferior donde se tocan (una sola linea) y
+  la linea de la inferior queda tapada donde se solapan. En el render con las capas apiladas ~10 % de los pixeles difieren del render completo (lineas interiores y la linea
+  de union), nunca quedan rendijas de transparencia en un mismo modelo.
+- **Acciones nuevas de un jefe ya redibujado** (`nivel: jefe` + `render: {igual_que: <otra salida>/render/comun/meta.json}`): el yaml nuevo repite modelo, equipo, zonas y colores, copia `blend/base.blend` de la
+  salida anterior (misma malla) y lista la accion ancla ya redibujada (mismos `frames`/`duraciones`, `redibujos_previos:` con sus `*_qp.png`) mas las acciones nuevas. `igual_que` impone escala, celda, pivote y
+  pivote de mundo de la referencia (si una pose no cabe en la celda falla diciendo cuanto falta); las acciones que la referencia no tiene usan sus propios frames y la verificacion de hojas solo exige igualdad
+  de las acciones comunes. Los redibujos anteriores no se tocan ni se invalidan (ejemplo: `art/sprites/jaguar_acciones.yaml` del juego).
+- **Mezclar armaduras de dos modelos con el mismo esqueleto**: renderiza el segundo con `render: {igual_que: <meta.json del primero>}`. Godot apila las capas **por indice de
+  celda, sin realinear**, asi que `igual_que` impone la MISMA escala, pivote de mundo, frames/duraciones, **celda y pivote en px** (`render_sprites.py --celda --pivote-px`) y, al
+  terminar `preparar`, comprueba que las hojas del cuerpo y de CADA capa y accion (celda, pivote, direcciones, cantidad y orden de frames, instante del clip, duraciones) son
+  iguales a las de la referencia (`compat_hojas.py`); si algo difiere, falla. Si la silueta de un modelo no cabe en la celda de la referencia, falla diciendo la celda minima: ampliala
+  en la referencia con `render: {celda: [W, H], pivote_px: [X, Y]}` (todos la heredan) y rehaz todos. Antes (celda y pivote medidos por modelo) el pivote difiere 1 px o la celda
+  es menor y las piezas se desplazaban frame a frame al mezclar. Pasa las carpetas a Godot (`godot_export.py --hojas A=.. B=.. [--base A]`; `godot: {con: {B: ..}, base: A}` en el
+  yaml): cada ranura rota entre modelos, y con `--base` el cuerpo completo de ese modelo va **debajo** de la pila. `assetgen sprites unir --config B.yaml --con A.yaml [--base C.yaml]`
+  mide, apilando por indice (falla si celda/pivote difieren), el desajuste en px de las uniones cabeza-torso, torso-brazos y torso-piernas en el caso mezclado peor
+  (`unir_<otro>[_base].json`): desplazamiento de la costura (medio/p95/max), rendijas de transparencia por frame (con `--base`, las que el cuerpo completo no tapa) y solape;
+  veredicto `ok`/`justo`/`mal`. `assetgen sprites mezclar --piezas cabeza=a.yaml,torso=b.yaml,... [--base c.yaml] --accion caminar --out x.png` compone la hoja de vista previa
+  (8 direcciones x frames de la accion, fondo #14161f, x2 nearest, rejilla tenue y marca de pivote) apilando por indice, para revisar a ojo antes de aceptar una mezcla.
+- **`exagerar`**: restriccion Limit Scale local (min = max) en el hueso, evaluada despues de la animacion, igual en todos los frames; los pies no se mueven (el pivote y la
+  escala se miden con la cabeza ya exagerada). `cabeza` = hueso raiz de la cabeza; `manos` = las dos palmas; `equipo` = factor que se multiplica con la `escala` de cada prop.
+  La escala de referencia (`escala_desde: reposo`) se mide sin el equipo: un arma larga no encoge al personaje.
+- **`colores_zona`**: la clave es el id de zona (`assetgen sprites zonas`), una region (`cabeza`, `brazo`...), el nombre de un prop (`escudo`) o de una zona de prop (`escudo.borde`).
+  La zona toma ese color como base; sombra, luz y oscuro se generan (mismas reglas de matiz que la rampa normal) y se AÑADEN a la paleta, fuera del k-means: no se mezclan al
+  cuantizar. Las zonas del equipo llevan siempre su color de material como color fijo. **La paleta crece** (hasta 4 colores por color fijo): baja `paleta_colores` si quieres ~32 en total.
+  `paleta_colores` (por personaje) fija los colores del k-means de la base dibujada (24 por defecto).
+- **Godot**: `godot_export.py` copia las capas, escribe un SpriteFrames por capa (`personaje_<PAL>_<capa>.tres`) y **corre `godot --headless --import`** al terminar (Godot de
+  `godot:` en `~/.config/assetgen/config.yaml`, variable `GODOT`, `godot` en el PATH o `/Applications/Godot.app`; `--sin-importar` lo salta): la demo ya no falla con "There is no
+  animation reposo_s". La demo apila las capas como `AnimatedSprite2D` sincronizados (misma animacion y frame) y deja rotar cada ranura con **1-6** (demo con movimiento) o
+  **F1-F6** (ambas): cabeza, torso, brazos, piernas, props en ese orden; cada pulsacion pasa al siguiente modelo que tenga la ranura y, al final, a "ninguno".
+- Los cambios en `equipo`, `exagerar`, `capas_cuerpo`, `colores_zona`, `paleta_colores` o `render` se detectan con firmas (`<salida>/firmas/`) y rehacen solo lo afectado (blend de equipo,
+  render comun, hojas, proyecto Godot); lo demas no se repite.
+- **Nivel `jefe`** (`ejemplo: mi_juego/sprites/jaguar_jefe.yaml`): admite `equipo` con `capa: false`, `exagerar` y `colores_zona`; rechaza `capas_cuerpo`, props con
+  `capa: true` y `render.igual_que` con un mensaje claro (el redibujo con IA parte del personaje completo, no de capas). Los props y las proporciones exageradas entran en el
+  render por accion y en el comun, en el pase de zonas (`zn`), en las **guias de profundidad** que ve Qwen-Image-Edit, en los pies 3D y en la colocacion, porque todo sale del
+  mismo `equipo.blend`. Color: `colores_zona` y el `color` de cada prop (clave de prop = todas sus zonas) se pasan a `rampas_comunes.py --colores-zona <json> --paleta-salida
+  ensamble/paleta_zonas.txt`: las zonas fijas ignoran lo que dibujo la IA y usan una rampa generada del color dado (oscuro/sombra/base/luz, con las reglas de `dibujado.rampa_forzada`,
+  `rampa_fija: {giro: 8, oscuro: 0.3}` (opcional) ajusta esas rampas: `giro` = grados que la sombra y el oscuro giran hacia el matiz frio (defecto 28; con naranjas 28 da carmesi), `oscuro` = factor de L del tono mas oscuro (defecto 0.62; ~0.3 da casi negro, util para manchas/rosetas).
+  de 1 familia, 4 tonos AÑADIDOS al final de la paleta); `redibujo_post.py` elige el tono por la luminosidad del redibujo (la IA da luz y detalle) y `pies_3d.py` usa la misma rampa.
+  Cambiar `colores_zona` rehace rampas, sprites, pies y hojas (firma `firmas/zonas_jefe.json`) sin repetir imagenes del pod. Una zona = una rampa: no fijes zonas que mezclan colores
+  en el concepto (cabeza con craneo blanco y pelaje). Los props sin color fijo toman los colores de la IA (en `base` siempre fijan su color de material). Con `paleta_colores`
+  (k-means de los redibujos) mas los tonos fijos la paleta final es ~`paleta_colores` + 4 por color fijo distinto.
+- **Espejo con equipo** (jefe): si algun prop va en un hueso distinto de `cabeza` (escudo en una mano, arma en la otra) el personaje es asimetrico y voltear w<-e cambiaria el escudo y
+  el arma de mano. `espejo: auto` resuelve entonces a **8 direcciones reales** (sin correr el chequeo de simetria; el log lo dice) y `espejo: si` se respeta pero avisa. Cuesta 208
+  imagenes (26 poses x 8) en vez de 130. `k` por accion: con `render.alto: 80` usa `k: 8` (alto*k ~ 640 de los 1024 px de la guia).
+- **Limites**: `capas_cuerpo`, props con `capa: true` y `render.igual_que` solo existen en nivel `base`; props rigidos (sin deformacion ni telas); un modelo mezclado
+  de otro esqueleto o con proporciones distintas deja costuras desplazadas (medidas con `unir`); el holdout recorta lo que una capa inferior tapa; si un prop o region queda fuera
+  de la celda el render la agranda para todo el personaje; los GLB de armadura generados por separado rara vez comparten proporciones: pasar por `unir` antes de aceptarlos.

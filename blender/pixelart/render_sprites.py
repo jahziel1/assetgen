@@ -48,6 +48,20 @@ Argumentos:
   --duraciones A=d,d,..;B=..      duracion de cada frame clave explicito, en unidades de 1/fps: `garra=2,3,1,4,3` (sin esto se calcula por tiempo
                          hasta los puntos medios, como --poses-clave)
   --solo-medir           no renderiza, solo imprime/escribe meta.json
+
+CAPAS (equipo.py): las mallas con la propiedad personalizada `capa_nombre` (+ `capa_orden` y `capa_principal`) forman CAPAS apilables: props de equipo
+con `capa: true` y regiones del cuerpo (`capas_cuerpo`: piernas < torso < brazos < cabeza). El pase normal (`frames/`, `zn/`, `prof/`) es el
+personaje COMPLETO de referencia (cuerpo + equipo sin capa; las capas con `capa_principal` = 0, es decir los props en capa cuando el cuerpo no
+esta dividido, no salen). Por cada capa NOMBRE se hacen pases propios `frames_NOMBRE/`, `zn_NOMBRE/`, `prof_NOMBRE/` con solo esa capa
+visible y como HOLDOUT (transparentes pero tapan) todo lo que no es capa (cuerpo sin dividir, equipo sin capa) y las capas de ORDEN MENOR
+(las que se dibujan debajo): el holdout por profundidad deja solo los pixeles de la capa que no tapa algo que va por debajo en la pila. Las
+capas de orden mayor se ignoran (se dibujan encima y su propia hoja ya recorta lo que las tapa). Asi, al apilar por orden se obtiene
+exactamente el render completo, y quitar o cambiar una capa SUPERIOR no deja huecos (sus pixeles siguen en las inferiores). Misma
+camara, celda, pivote, frames y duraciones para todas las hojas. meta.json `capas`: {NOMBRE: {frames, zn, prof, orden}}.
+--celda W,H / --pivote-px X,Y: fijan la celda y el pivote en px (la silueta debe caber; si no, falla diciendo la celda necesaria). Con igual_que
+todos los modelos que se mezclan salen con la MISMA celda y pivote (Godot apila las hojas por indice de celda, sin realinear).
+--escala-px F / --pivote-mundo X,Y,Z: fijan la escala (px por unidad) y el punto de mundo del pivote en vez de medirlos (para que modelos distintos con el
+mismo esqueleto, renderizados con --frames-clave/--duraciones iguales, queden alineados al pixel y se puedan mezclar capas).
 """
 import json
 import math
@@ -64,6 +78,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import argparse
 
 import _comun as C
+import compat_hojas as CH
 
 # colores clave del efecto (emision pura, ver efecto_fuego.py): postproceso_sprites.py los cambia por colores de la paleta
 FX_COLORES = {"nucleo": "00ff00", "medio": "0000ff", "borde": "ff00ff"}
@@ -333,6 +348,10 @@ def main():
     ap.add_argument("--poses-clave", default="0")
     ap.add_argument("--frames-clave", default="")
     ap.add_argument("--duraciones", default="")
+    ap.add_argument("--escala-px", type=float, default=None)
+    ap.add_argument("--pivote-mundo", default=None)
+    ap.add_argument("--celda", default=None, help="W,H: celda FIJA (con --pivote-px); si la silueta no cabe falla diciendo la celda necesaria")
+    ap.add_argument("--pivote-px", default=None, help="X,Y desde arriba: pivote FIJO de la celda (con --celda)")
     args = C.args_tras_guiones(ap)
     args.luz = [float(x) for x in args.luz.split(",")]
     args.relleno = [float(x) for x in args.relleno.split(",")]
@@ -443,6 +462,8 @@ def main():
     todos = np.concatenate(list(poses.values()))
     cuerpo = np.array([(p.min(0) + p.max(0)) / 2 for p in poses.values()]).mean(0)
     pivote = Vector((cuerpo[0], cuerpo[1], todos[:, 2].min()))
+    if args.pivote_mundo:
+        pivote = Vector([float(x) for x in args.pivote_mundo.split(",")])
     P = np.array(pivote)
 
     # ejes de la camara (mundo)
@@ -472,7 +493,8 @@ def main():
             o.hide_render = True
         sc.frame_set(sc.frame_start)
         bpy.context.view_layer.update()
-        vref = vertices_mundo(bpy.context.evaluated_depsgraph_get(), mallas)
+        # la escala sale del cuerpo (sin el equipo): un arma larga no encoge al personaje
+        vref = vertices_mundo(bpy.context.evaluated_depsgraph_get(), [o for o in mallas if "equipo" not in o] or mallas)
     else:
         an, _, fr = ref.partition(":")
         tr = next((t for t in trabajos if t[0] == limpio(an) or (t[1] and t[1].name == an)), None)
@@ -486,7 +508,7 @@ def main():
     for d in dirs:
         px, py = proyectar(vref, rots[d])
         lado_ref = max(lado_ref, max(px.max() - px.min(), py.max() - py.min()))
-    esc = args.alto / lado_ref  # px por unidad de mundo: la pose de referencia mide --alto px de lado mayor
+    esc = args.escala_px or (args.alto / lado_ref)  # px por unidad de mundo: la pose de referencia mide --alto px de lado mayor
 
     # ---- celda = union de siluetas de todas las poses y direcciones + margen
     izq = der_ = abajo = arriba = 0.0
@@ -503,6 +525,14 @@ def main():
     H += H % 2
     pivx = W // 2
     pivy = H - pivy_abajo  # desde arriba
+    if args.celda or args.pivote_px:
+        # celda y pivote impuestos (render.igual_que / render.celda): todos los modelos que se mezclan comparten celda, pivote y frames
+        if not (args.celda and args.pivote_px):
+            raise SystemExit("--celda y --pivote-px van juntos")
+        W, H = [int(x) for x in args.celda.split(",")]
+        pivx, pivy = [int(x) for x in args.pivote_px.split(",")]
+        CH.comprobar_celda(izq * esc + mg, der_ * esc + mg, abajo * esc + mg, arriba * esc + mg, (W, H), (pivx, pivy))
+        pivy_abajo = H - pivy
     lado = max(W, H)
     cam.data.ortho_scale = lado / esc
     cam.data.shift_x = -(pivx - W / 2) / lado
@@ -562,26 +592,51 @@ def main():
     if args.pases:
         pases += [("zn", material_datos_zn(args.umbrales_luz)), ("prof", material_datos_prof(zmin_, 2 * zr_))]
     originales = {o: o.data.materials[0] for o in mallas if o.data.materials}
-    for carpeta, mat in pases:
-        os.makedirs(os.path.join(args.salida, carpeta), exist_ok=True)
-        for o, m0 in originales.items():
-            o.data.materials[0] = m0 if mat is None else mat
-        sc.view_settings.view_transform = "Standard" if mat is None else "Raw"
-        for nombre, act, frames, f0, f1, *_ in trabajos:
-            if act is not None:
-                asignar_accion(arm, act)
-            visibles_en(act.name if act else None, mallas, fx)
-            if mat is not None:  # pases de datos: solo el personaje (el fuego se lee del pase de color)
-                for o in fx:
-                    o.hide_render = True
-            for i, f in enumerate(frames):
-                sc.frame_set(f)
-                for d in dirs:
-                    piv.rotation_euler = (0, 0, rots[d])
-                    bpy.context.view_layer.update()
-                    sc.render.filepath = os.path.join(args.salida, carpeta, "%s_%s_%03d.png" % (nombre, d, i))
-                    bpy.ops.render.render(write_still=True)
-                    n += 1
+    capas = {}
+    for o in mallas:
+        if o.get("capa_nombre"):
+            capas.setdefault(str(o["capa_nombre"]), {"orden": int(o.get("capa_orden", 0)), "objs": []})["objs"].append(o)
+    if capas and args.pases:
+        meta["capas"] = {n: {"frames": "frames_" + n, "zn": "zn_" + n, "prof": "prof_" + n, "orden": c["orden"]} for n, c in capas.items()}
+        json.dump(meta, open(os.path.join(args.salida, "meta.json"), "w"), indent=1)
+    elif capas:
+        print("AVISO: hay capas pero sin --pases: se renderizan junto con el cuerpo")
+        capas = {}
+    en_capa = {o for c in capas.values() for o in c["objs"]}
+    conjuntos = [(None, "")] + [(n, "_" + n) for n in sorted(capas, key=lambda k: capas[k]["orden"])]
+    for capa, suf in conjuntos:
+        for o in mallas:        # visibilidad del conjunto (ver docstring: holdout de lo que no es capa y de las capas de orden menor)
+            o.is_holdout = False
+            if capa is None:
+                o.hide_render = bool(o in en_capa and not o.get("capa_principal"))
+            elif o in capas[capa]["objs"]:
+                o.hide_render = False
+            elif o in en_capa:
+                menor = int(o.get("capa_orden", 0)) < capas[capa]["orden"]
+                o.hide_render, o.is_holdout = (not menor), menor
+            else:
+                o.hide_render, o.is_holdout = False, True
+        for carpeta, mat in pases:
+            carpeta_out = carpeta + suf
+            os.makedirs(os.path.join(args.salida, carpeta_out), exist_ok=True)
+            for o, m0 in originales.items():
+                o.data.materials[0] = m0 if mat is None else mat
+            sc.view_settings.view_transform = "Standard" if mat is None else "Raw"
+            for nombre, act, frames, f0, f1, *_ in trabajos:
+                if act is not None:
+                    asignar_accion(arm, act)
+                visibles_en(act.name if act else None, mallas, fx)
+                if mat is not None or capa is not None:  # pases de datos y capas: solo el personaje (el fuego se lee del pase de color del cuerpo)
+                    for o in fx:
+                        o.hide_render = True
+                for i, f in enumerate(frames):
+                    sc.frame_set(f)
+                    for d in dirs:
+                        piv.rotation_euler = (0, 0, rots[d])
+                        bpy.context.view_layer.update()
+                        sc.render.filepath = os.path.join(args.salida, carpeta_out, "%s_%s_%03d.png" % (nombre, d, i))
+                        bpy.ops.render.render(write_still=True)
+                        n += 1
     print("renderizados", n, "frames en %.1fs (total %.1fs)" % (time.time() - t1, time.time() - t0))
 
 

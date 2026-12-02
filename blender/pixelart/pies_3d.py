@@ -129,8 +129,8 @@ def main():
         os.makedirs(dst, exist_ok=True)
         meta = json.load(open(os.path.join(A["render"], "meta.json")))
         n = meta["acciones"][acc]["frames"]
-        zp = [z["id"] for z in meta["zonas"] if z["region"] == "pierna"]
-        rampa = {int(zid): [hex_rgb(h) for h in v["familias"][0]["colores"]] for zid, v in ramp.items() if v["region"] == "pierna" and v["familias"]}
+        zp = [z["id"] for z in meta["zonas"] if z.get("region") == "pierna"]   # sin zonas_rig: no hay piernas por region y los pies se copian tal cual
+        rampa = {int(zid): [hex_rgb(h) for h in v["familias"][0]["colores"]] for zid, v in ramp.items() if v.get("region") == "pierna" and v["familias"]}
         zp = [z for z in zp if z in rampa]
         frames_pies = None if A["pies_frames"] is None else set(A["pies_frames"])
         for d in A["direcciones"]:

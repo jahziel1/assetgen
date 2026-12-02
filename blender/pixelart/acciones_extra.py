@@ -4,6 +4,8 @@ secundario.py), pensadas para `render_sprites.py --frames-clave` y `render_guias
 
 Uso (Blender 5.x):
   Blender -b -P acciones_extra.py -- --entrada sec.blend --salida sec_garra.blend [--acciones garra,morir2] [--frente -1] [--params '{"garra":{...}}']
+  Acciones nuevas: cualquier nombre que venga en --params con {frames, duraciones, secuencia, poses[, recuperacion, loop, orden]} y `_rig` (cadenas de huesos a mano si analizar se equivoca) y `_forma` ({postura: {acciones, inclina, cuello}, escalas: {hueso: factor|[x,y,z]}}: exageracion de forma) (loop: true = accion en bucle; una
+  pose sin `brazo_izq` solo mueve el brazo derecho; sin alas ni cola los humanoides ignoran esas claves; ver art/sprites/anima_hueca_redibujo.yaml).
   --solo-poses: no guarda el .blend, solo imprime el analisis del rig (huesos encontrados) y las alturas.
 
 Como entiende el rig: `semantica_rig.analizar` da tronco (raiz -> columna), brazos, alas, cola, cabeza y piernas por geometria; el lado derecho del
@@ -91,7 +93,7 @@ def actualizar():
 
 
 class Figura:
-    def __init__(self, arm, frente=-1):
+    def __init__(self, arm, frente=-1, rig=None):
         self.arm = arm
         self.obj = next(o for o in bpy.data.objects if o.type == "MESH" and o.parent == arm) if any(
             o.type == "MESH" and o.parent == arm for o in bpy.data.objects) else next(o for o in bpy.data.objects if o.type == "MESH")
@@ -109,8 +111,10 @@ class Figura:
             return float(np.dot(self.H[cadena[-1]] - np.array([cx, 0, 0]), np.array(self.r)))
         cad = self.A["cadenas"]
         self.brazos = {"der": max(cad["brazo"], key=lado), "izq": min(cad["brazo"], key=lado)}
-        self.alas = {"der": max(cad["ala"], key=lado), "izq": min(cad["ala"], key=lado)}
-        self.cola = max(cad["cola"], key=len)
+        # un humanoide sin alas ni cola (p. ej. un esqueleto): cadenas vacias (las poses que las nombran las ignoran)
+        alas = cad.get("ala") or []
+        self.alas = {"der": max(alas, key=lado), "izq": min(alas, key=lado)} if alas else {"der": [], "izq": []}
+        self.cola = max(cad["cola"], key=len) if cad.get("cola") else []
         ruta, x = [], bones[self.A["columna"]]
         while x is not None:
             ruta.append(x.name)
@@ -124,6 +128,15 @@ class Figura:
         patas = [b for b in bones if reg[b.name] == "pierna" and (b.parent is None or reg[b.parent.name] != "pierna")]
         patas = [[x.name for x in SR.hijos_mas_largo(b)] for b in patas]
         self.piernas = {"der": max(patas, key=lado), "izq": min(patas, key=lado)}
+        # rig atipico (p. ej. un esqueleto de Puppeteer cuyos brazos caen en `pierna` o la mano en `cabeza`): `_rig` del --params fija las cadenas a mano:
+        # {"tronco": [raiz, columna...], "cuello": [huesos], "cabeza": [huesos], "brazos": {"der": [...], "izq": [...]}, "piernas": {"der": [...], "izq": [...]}}
+        if rig:
+            for k in ("brazos", "piernas", "cuello", "cabeza"):
+                if k in rig:
+                    setattr(self, k, rig[k])
+            if "tronco" in rig:
+                self.tronco = list(rig["tronco"])
+                self.raiz = self.tronco[0]
         # mascara de vertices de ala (por pesos) para apoyar el cuerpo en el suelo sin contar las alas
         regs = {b.name: reg[b.name] for b in bones}
         vg = {g.index: regs.get(g.name) for g in self.obj.vertex_groups}
@@ -302,8 +315,8 @@ class Figura:
 def construir(fig, nombre, params):
     P = params[nombre]
     act = bpy.data.actions.new(nombre)
-    act["orden"] = {"garra": 5, "morir2": 6}.get(nombre, 9)
-    act["loop"] = False
+    act["orden"] = P.get("orden", {"garra": 5, "morir2": 6}.get(nombre, 9))
+    act["loop"] = bool(P.get("loop", False))
     act.use_fake_user = True
     fig.arm.animation_data_create()
     fig.arm.animation_data.action = act
@@ -317,6 +330,58 @@ def construir(fig, nombre, params):
             fig.pose(P["poses"][clave])
         fig.clavar(fr)
     return act
+
+
+def agachar(fig, cfg):
+    """`_forma.postura`: encorva en TODOS los cuadros de las acciones dadas (reposo, caminar...) el tronco y el cuello (`inclina`/`cuello` en grados, + = atras,
+    mismas convenciones que las poses). Se hornea en la accion: pasada 1 evalua y gira, pasada 2 escribe las claves (si no, las claves nuevas contaminan la evaluacion)."""
+    arm = fig.arm
+    rs = __import__("render_sprites")
+    espina = fig.tronco[1:]
+    for nom in cfg.get("acciones", []):
+        act = bpy.data.actions.get(nom)
+        if act is None:
+            continue
+        arm.animation_data_create()
+        rs.asignar_accion(arm, act)
+        f0, f1 = int(round(act.frame_range[0])), int(round(act.frame_range[1]))
+        huesos = list(espina) + list(fig.cuello)
+        datos = {}
+        for fr in range(f0, f1 + 1):
+            bpy.context.scene.frame_set(fr)
+            actualizar()
+            for n in espina:
+                fig.girar(n, fig.r, cfg.get("inclina", 0) / max(1, len(espina)))
+            for n in fig.cuello:
+                fig.girar(n, fig.r, cfg.get("cuello", 0) / len(fig.cuello))
+            datos[fr] = {n: (arm.pose.bones[n].rotation_quaternion.copy(), arm.pose.bones[n].location.copy()) for n in huesos}
+        for fr, d in datos.items():
+            for n, (q, l) in d.items():
+                pb = arm.pose.bones[n]
+                pb.rotation_quaternion, pb.location = q, l
+                pb.keyframe_insert("rotation_quaternion", frame=fr)
+                pb.keyframe_insert("location", frame=fr)
+        print("postura", nom, "frames", f0, f1)
+    arm.animation_data.action = None
+
+
+def escalar_huesos(arm, escalas):
+    """`_forma.escalas`: {hueso: factor | [x, y, z]} escala en pose LOCAL igual en todos los cuadros (restriccion Limit Scale; y = largo del hueso)."""
+    for nombre, f in escalas.items():
+        fx, fy, fz = (f, f, f) if not isinstance(f, (list, tuple)) else f
+        pb = arm.pose.bones[nombre]
+        for c in list(pb.constraints):
+            if c.name == "exagerar":
+                pb.constraints.remove(c)
+        c = pb.constraints.new("LIMIT_SCALE")
+        c.name = "exagerar"
+        c.owner_space = "LOCAL"
+        for ax, v in zip("xyz", (fx, fy, fz)):
+            setattr(c, "use_min_" + ax, True)
+            setattr(c, "use_max_" + ax, True)
+            setattr(c, "min_" + ax, v)
+            setattr(c, "max_" + ax, v)
+        c.use_transform_limit = False
 
 
 def fusionar(a, b):
@@ -342,7 +407,10 @@ def main():
     params = copy.deepcopy(PARAMS)
     if args.params:
         fusionar(params, json.loads(args.params))
-    fig = Figura(arm, frente=int(args.frente))
+    forma = params.get("_forma") or {}
+    if forma.get("postura"):       # encorvar reposo/caminar ANTES de crear la figura: asi la pose base de las acciones nuevas ya va encorvada
+        agachar(Figura(arm, frente=int(args.frente), rig=params.get("_rig")), forma["postura"])
+    fig = Figura(arm, frente=int(args.frente), rig=params.get("_rig"))
     print("raiz", fig.raiz, "tronco", fig.tronco, "cuello", fig.cuello, "cabeza", fig.cabeza)
     print("brazos", fig.brazos, "alas", fig.alas, "cola", fig.cola, "piernas", fig.piernas)
     print("suelo_z (base, sin alas)", round(fig.suelo_z, 4), "ejes: f", tuple(fig.f), "r", tuple(fig.r))
@@ -355,6 +423,8 @@ def main():
         print("accion", nombre, "frames", params[nombre]["frames"], "duraciones", params[nombre]["duraciones"])
     fig.arm.animation_data.action = None
     fig.poner_base()
+    if forma.get("escalas"):
+        escalar_huesos(fig.arm, forma["escalas"])
     bpy.ops.wm.save_as_mainfile(filepath=args.salida)
     print("guardado", args.salida)
 

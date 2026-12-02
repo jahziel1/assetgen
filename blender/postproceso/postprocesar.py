@@ -18,6 +18,7 @@ def main():
     p.add_argument('--caras', type=int, default=20000)
     p.add_argument('--tex', type=int, default=2048)
     p.add_argument('--margen', type=float, default=0.004)
+    p.add_argument('--metodo', default='auto', choices=['auto', 'quadriflow', 'voxel_qf', 'voxel_dec'])
     a = p.parse_args(argv)
 
     R.reset()
@@ -26,7 +27,7 @@ def main():
     low = high.copy(); low.data = high.data.copy(); bpy.context.scene.collection.objects.link(low)
     low.name = 'low'
     t0 = time.time()
-    low, rlog = R.remesh(low, a.caras, 'auto', a.margen)
+    low, rlog = R.remesh(low, a.caras, a.metodo, a.margen)
     t_rem = time.time() - t0
     blog = K.run(high, low, a.salida, a.tex)
     log = dict(entrada=a.alta, salida=a.salida, caras_objetivo=a.caras, tex=a.tex,

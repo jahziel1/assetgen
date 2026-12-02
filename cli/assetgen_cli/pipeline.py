@@ -254,7 +254,10 @@ def modo_pod_compartido(unificadas, post, hay_rig, motor="trellis2"):
 
 
 def _args_etapa(args, **kw):
-    d = dict(vars(args)); d.update(kw)
+    d = dict(vars(args))
+    # opciones propias de `3d` que `construir` no declara
+    d.setdefault("semillas", None); d.setdefault("multivista", False); d.setdefault("dry_run", False)
+    d.update(kw)
     return argparse.Namespace(**d)
 
 

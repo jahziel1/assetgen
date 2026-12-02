@@ -42,6 +42,19 @@ modo anterior (cuantizar el color renderizado). Opciones del modo dibujado:
   Con --igualar-a el color base de cada zona se elige tras igualar la luminosidad de las zonas al concepto.
   Si el render tiene `duracion` por frame (--poses-clave) se pasa a sheets.json.
 
+Colores fijos por zona (--colores-zona): {zona: "#hex"} (JSON en linea o ruta a un .json). La clave es el id de zona (`assetgen sprites
+zonas` las lista), el `nombre` de una zona del equipo ("escudo.borde"), una region ("cabeza", "brazo"...) o el nombre de un prop ("escudo" =
+todas sus zonas). La zona pasa a tener ESE color base: sus tonos de sombra / luz / oscuro se generan (dibujado.rampa_forzada) y se AÑADEN a la
+paleta (no entran en el k-means, asi no se mezclan al cuantizar con el resto); la paleta final = --colores + hasta 4 por color fijo distinto. Las zonas del equipo (`region: equipo:<nombre>`) llevan siempre su color de material como color fijo.
+
+Capas de equipo (render_sprites.py, meta.json `capas`): ademas de las hojas del cuerpo se escribe una hoja por capa en <salida>/capa_<NOMBRE>/
+(mismos nombres de accion, mismas filas/columnas, `sheets.json` propio; el principal las declara en `capas`). Las capas usan la MISMA paleta
+y las mismas tablas de zonas que el cuerpo. CONTORNO: cada capa se compone como imagen propia (sus lineas interiores y su contorno de 1 px
+exterior los calcula dibujado.componer solo con los pixeles de esa capa) y la capa se apila ENCIMA del cuerpo: el contorno del prop cubre el
+borde del cuerpo donde se tocan (una sola linea, sin doble contorno) y el contorno del cuerpo queda tapado por el prop donde se solapan. Donde el
+cuerpo tapa al prop (holdout) el contorno del prop se dibuja sobre el borde del cuerpo, que sigue teniendo el suyo debajo: una linea. Efectos
+(fuego) solo en el cuerpo.
+
 Efectos (fuego de efecto_fuego.py): los pixeles con los colores clave de meta.json `fx_colores` (nucleo/medio/borde) se
 cambian por colores de la paleta elegidos por rol (el mas claro calido, naranja, rojo), sin pasar por la igualacion; el
 contorno de esos pixeles (si no tocan al personaje) usa el color del rol `borde`.
@@ -95,33 +108,80 @@ def contorno(idx, oscuro_de, base_n, vec, fijo):
     return out
 
 
-def estilo_dibujado(args, meta, frames, claves, pal_rgb, pal_lab, idx_osc, rol_pal, es_fx, rol_u, unicos, t0):
-    """Modo --estilo dibujado: devuelve (paleta_np, paleta_u8, sheets_idx, K). Ver dibujado.py."""
+def resolver_forzados(spec, zonas):
+    """{clave: hex} -> {id de zona: hex}. Clave = id | nombre de zona | region | nombre de prop (equipo). Falla en voz alta si no coincide."""
+    out = {}
+    for k, hx in (spec or {}).items():
+        ids = []
+        for z in zonas:
+            if str(z["id"]) == str(k) or z.get("nombre") == k or z.get("region") == k or z.get("region") == "equipo:" + str(k):
+                ids.append(z["id"])
+        if not ids:
+            raise SystemExit("--colores-zona: '%s' no coincide con ninguna zona. Disponibles: %s" % (
+                k, ", ".join("%d(%s%s)" % (z["id"], z.get("region", "?"), "/" + z["nombre"] if z.get("nombre") else "") for z in zonas)))
+        for i in ids:
+            out[i] = hx
+    return out
+
+
+def estilo_dibujado(args, meta, frames, claves, pal_rgb, pal_lab, idx_osc, rol_pal, es_fx, rol_u, unicos, t0, claves_capa=None, forzados=None):
+    """Modo --estilo dibujado: devuelve (paleta_np, paleta_u8, sheets_idx, K, sheets_capas). `claves_capa` = [(capa, acc, dir, i)] (pases
+    zn_<capa>/prof_<capa>); `sheets_capas` = {capa: {(acc, dir, i): idx}}. `forzados` = {id de zona: hex} (ver --colores-zona). Ver dibujado.py."""
     if "pases" not in meta or not meta.get("zonas"):
         raise SystemExit("--estilo dibujado necesita render_sprites.py --pases y una malla con zonas (simplificar.py --zonas K)")
     mp = meta["profundidad"]
     zlab = C.srgb_a_oklab(np.array([C.hex_a_rgb(z["color"]) for z in meta["zonas"]]))
+    forzados = forzados or {}
+    for z, hx in forzados.items():
+        zlab[z] = C.srgb_a_oklab(np.array([C.hex_a_rgb(hx)]))[0]
     datos, cuentas = {}, np.zeros(len(zlab))
-    for k in claves:
-        acc, d, i = k
+    claves_capa = claves_capa or []
+    for k in [(None,) + c for c in claves] + [tuple(c) for c in claves_capa]:
+        capa, acc, d, i = k
         nom = "%s_%s_%03d.png" % (acc, d, i)
-        zn = C.leer_png(os.path.join(args.entrada, meta["pases"]["zn"], nom))
-        pr = C.leer_png(os.path.join(args.entrada, meta["pases"]["prof"], nom))
+        carp = {x: meta["pases"][x] + ("_" + capa if capa else "") for x in ("zn", "prof")}
+        zn = C.leer_png(os.path.join(args.entrada, carp["zn"], nom))
+        pr = C.leer_png(os.path.join(args.entrada, carp["prof"], nom))
         datos[k] = D.decodificar(zn, pr, mp)
         zona, _b, _n, _d, op = datos[k]
         cuentas += np.bincount(np.minimum(zona[op], len(zlab) - 1), minlength=len(zlab))[:len(zlab)]
+    if forzados:   # rampa propia de cada zona fija: sus 4 tonos se añaden a la paleta (fuera del k-means)
+        extra, ramp_f = [], {}
+        for z in sorted(forzados):
+            tonos = D.rampa_forzada(zlab[z])
+            idx_t = []
+            for lab in tonos:
+                rgb = np.round(np.clip(C.oklab_a_srgb(lab[None]), 0, 1)[0] * 255) / 255
+                hit = [j for j, e in enumerate(list(pal_rgb) + extra) if np.abs(np.asarray(e) - rgb).max() < 1e-6]
+                if hit:
+                    idx_t.append(hit[0])
+                else:
+                    extra.append(rgb)
+                    idx_t.append(len(pal_rgb) + len(extra) - 1)
+            ramp_f[z] = idx_t
+        pal_rgb = np.concatenate([np.asarray(pal_rgb), np.array(extra)]) if extra else np.asarray(pal_rgb)
+        pal_lab = C.srgb_a_oklab(pal_rgb)
+        print("colores fijos: %d zona(s), +%d colores en la paleta (%d en total)" % (len(forzados), len(extra), len(pal_rgb)))
     conc = None
     if args.igualar_a:
         pc = C.srgb_a_oklab(C.pixeles_concepto(args.igualar_a))
         conc = pc[C.asignar(pc, pal_lab) != idx_osc]
     tab = D.tablas_zonas(zlab, np.maximum(cuentas, 1), pal_lab, idx_osc, conc, args.descartar_oscuros)
+    if forzados:
+        for z, (s_, b_, l_, o_) in ramp_f.items():
+            tab["sombra"][z], tab["base"][z], tab["luz"][z], tab["osc"][z] = s_, b_, l_, o_
     base_l = pal_lab[tab["base"], 0]
     for z in range(len(zlab)):
         print("zona %d (%s, %d px): sombra %s base %s luz %s linea %s" % (
             z, meta["zonas"][z]["color"], cuentas[z], *[C.rgb_a_hex(pal_rgb[tab[n][z]]) for n in ("sombra", "base", "luz", "osc")]))
+    sheets_capas = {}
+    for k in claves_capa:        # capas: misma paleta y tablas de zonas; cada una con su contorno (ver docstring del modulo)
+        zona, banda, nrm, dp, op = datos[tuple(k)]
+        idx, _op2 = D.componer(zona, banda, nrm, dp, op, tab, base_l, idx_osc, mp, args)
+        sheets_capas.setdefault(k[0], {})[tuple(k[1:])] = idx
     sheets_idx = {}
     for k in claves:
-        zona, banda, nrm, dp, op = datos[k]
+        zona, banda, nrm, dp, op = datos[(None,) + tuple(k)]
         idx, _op2 = D.componer(zona, banda, nrm, dp, op, tab, base_l, idx_osc, mp, args)
         # efecto (fuego): pixeles con colores clave del pase de color; borde de efecto con el rol `borde`
         a = frames[k]
@@ -142,7 +202,7 @@ def estilo_dibujado(args, meta, frames, claves, pal_rgb, pal_lab, idx_osc, rol_p
         sheets_idx[k] = idx
     print("frames compuestos (dibujado) (%.1fs)" % (time.time() - t0))
     paleta_np = np.array(pal_rgb)
-    return paleta_np, np.round(paleta_np * 255).astype(np.uint8), sheets_idx, len(pal_rgb)
+    return paleta_np, np.round(paleta_np * 255).astype(np.uint8), sheets_idx, len(pal_rgb), sheets_capas
 
 
 def main():
@@ -168,6 +228,7 @@ def main():
     ap.add_argument("--isla", type=int, default=3)
     ap.add_argument("--huerfanos", type=int, default=1)
     ap.add_argument("--oscurecer", type=float, default=0.45)
+    ap.add_argument("--colores-zona", default=None, help='{"zona": "#hex"} en linea o ruta a un .json (ver docstring)')
     args = C.args_tras_guiones(ap)
     if args.color_contorno is None:
         args.color_contorno = "paleta" if args.paleta else "auto"
@@ -188,9 +249,27 @@ def main():
                 frames[(acc, d, i)] = a
                 claves.append((acc, d, i))
     print("frames cargados:", len(frames), "(%.1fs)" % (time.time() - t0))
+    # capas de equipo: sus colores entran en la paleta global (sus frames solo se leen aqui; la composicion sale de los pases de datos)
+    claves_capa, color_capa = [], []
+    for capa, cinfo in (meta.get("capas") or {}).items():
+        if args.estilo != "dibujado":
+            raise SystemExit("las capas de equipo necesitan --estilo dibujado")
+        for acc, info in meta["acciones"].items():
+            for d in dirs:
+                for i in range(info["frames"]):
+                    a = C.leer_png(os.path.join(args.entrada, cinfo["frames"], "%s_%s_%03d.png" % (acc, d, i)))
+                    a[..., 3] = np.where(a[..., 3] >= 128, 255, 0)
+                    color_capa.append(a)
+                    claves_capa.append((capa, acc, d, i))
+    # las zonas del equipo llevan su color de material como color fijo (rampa propia: el k-means del cuerpo casi no las ve); --colores-zona manda
+    forzados = {z["id"]: z["color"] for z in (meta.get("zonas") or []) if str(z.get("region", "")).startswith("equipo:")}
+    if args.colores_zona:
+        spec = json.load(open(args.colores_zona)) if os.path.isfile(args.colores_zona) else json.loads(args.colores_zona)
+        forzados.update(resolver_forzados(spec, meta.get("zonas") or []))
+    forzados = forzados or None
 
     # ---- paleta global
-    todos = np.concatenate([f[f[..., 3] > 0][:, :3] for f in frames.values()])
+    todos = np.concatenate([f[f[..., 3] > 0][:, :3] for f in list(frames.values()) + color_capa])
     packed = (todos[:, 0].astype(np.uint32) << 16) | (todos[:, 1].astype(np.uint32) << 8) | todos[:, 2]
     unicos, cuentas = np.unique(packed, return_counts=True)
     ursgb = np.stack([(unicos >> 16) & 255, (unicos >> 8) & 255, unicos & 255], 1).astype(np.float64) / 255
@@ -233,9 +312,13 @@ def main():
         print("efectos: nucleo=%s medio=%s borde=%s" % tuple(C.rgb_a_hex(pal_rgb[i]) for i in rol_pal))
 
     if args.estilo == "dibujado":
-        paleta_np, paleta_u8, sheets_idx, K = estilo_dibujado(args, meta, frames, claves, pal_rgb, pal_lab, idx_osc, rol_pal, es_fx, rol_u, unicos, t0)
+        paleta_np, paleta_u8, sheets_idx, K, sheets_capas = estilo_dibujado(
+            args, meta, frames, claves, pal_rgb, pal_lab, idx_osc, rol_pal, es_fx, rol_u, unicos, t0, claves_capa, forzados)
         paleta = list(paleta_np)
     else:
+        if forzados:
+            raise SystemExit("--colores-zona necesita --estilo dibujado")
+        sheets_capas = {}
         # igualacion de luminancia al concepto (solo pixeles que no son efecto)
         lab_map = ulab.copy()
         if args.igualar_a:
@@ -307,8 +390,28 @@ def main():
             sheets_idx[k] = idx
         print("frames procesados (%.1fs)" % (time.time() - t0))
 
-    # ---- hojas
-    os.makedirs(args.salida, exist_ok=True)
+    # ---- hojas (cuerpo en <salida>/ y cada capa en <salida>/capa_<NOMBRE>/)
+    sheets = escribir_hojas(args.salida, meta, sheets_idx, paleta_np, paleta_u8, K)
+    if sheets_capas:
+        sheets["capas"] = []
+        # capas_solo: el cuerpo esta dividido en regiones; la hoja principal es solo el personaje completo de referencia (no se apila con las capas)
+        sheets["capas_solo"] = any(c in ("cabeza", "torso", "brazos", "piernas") for c in sheets_capas)
+        for capa, sidx in sorted(sheets_capas.items(), key=lambda kv: meta["capas"][kv[0]].get("orden", 0)):
+            orden = meta["capas"][capa].get("orden", 0)
+            carp = "capa_" + capa
+            sc_ = escribir_hojas(os.path.join(args.salida, carp), meta, sidx, paleta_np, paleta_u8, K)
+            sc_["capa"] = capa
+            json.dump(sc_, open(os.path.join(args.salida, carp, "sheets.json"), "w"), indent=1)
+            sheets["capas"].append({"nombre": capa, "carpeta": carp, "orden": orden})
+        json.dump(sheets, open(os.path.join(args.salida, "sheets.json"), "w"), indent=1)
+    print("hojas:", list(sheets["acciones"]), "capas:", [c["nombre"] for c in sheets.get("capas", [])], "paleta", len(paleta_np), "colores (%.1fs)" % (time.time() - t0))
+
+
+def escribir_hojas(salida, meta, sheets_idx, paleta_np, paleta_u8, K):
+    """Una hoja PNG por accion (filas = direcciones, columnas = frames) + paleta.png + sheets.json en `salida`. Devuelve el dict de sheets.json."""
+    W, H = meta["celda"]
+    dirs = meta["direcciones"]
+    os.makedirs(salida, exist_ok=True)
     info_out = {}
     for acc, info in meta["acciones"].items():
         n = info["frames"]
@@ -321,16 +424,16 @@ def main():
         rgba[m, :3] = paleta_u8[hoja[m]]
         rgba[m, 3] = 255
         nom = acc + ".png"
-        C.escribir_png(os.path.join(args.salida, nom), rgba)
+        C.escribir_png(os.path.join(salida, nom), rgba)
         info_out[acc] = {"archivo": nom, "frames": n, "ancho": n * W, "alto": len(dirs) * H,
                          "filas": {d: r for r, d in enumerate(dirs)}, "loop": info.get("loop", True),
                          "loop_cerrado": info.get("loop_cerrado", False),
                          **({"duracion": info["duracion"]} if info.get("duracion") else {})}
-    C.escribir_png(os.path.join(args.salida, "paleta.png"), paleta_u8[None, :, :])
+    C.escribir_png(os.path.join(salida, "paleta.png"), paleta_u8[None, :, :])
     sheets = {"celda": [W, H], "pivote": meta["pivote"], "sombra": meta.get("sombra"), "fps": meta["fps"], "direcciones": dirs, "acciones": info_out,
               "paleta": [C.rgb_a_hex(c) for c in paleta_np], "colores_base": K}
-    json.dump(sheets, open(os.path.join(args.salida, "sheets.json"), "w"), indent=1)
-    print("hojas:", list(info_out), "paleta", len(paleta), "colores (%.1fs)" % (time.time() - t0))
+    json.dump(sheets, open(os.path.join(salida, "sheets.json"), "w"), indent=1)
+    return sheets
 
-
-main()
+if __name__ == "__main__":
+    main()

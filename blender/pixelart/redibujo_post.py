@@ -545,7 +545,7 @@ def main():
             rampas = calcular_rampas(hist, pal_lab, args, zonas_armadura(args, zn_meta))
             if ruta_ramp:
                 os.makedirs(os.path.dirname(os.path.abspath(ruta_ramp)), exist_ok=True)
-                regs = {z["id"]: z["region"] for z in json.load(open(os.path.join(args.color_zona, "meta.json")))["zonas"]}
+                regs = {z["id"]: z.get("region", "") for z in json.load(open(os.path.join(args.color_zona, "meta.json")))["zonas"]}
                 json.dump({"paleta": os.path.abspath(args.paleta), "zonas": {str(z): {
                     "region": regs.get(z), "pixeles": int(hist[z].sum()),
                     "familias": [{"familia": NOM_FAM[f["familia"]], "peso": round(f["peso"], 3),

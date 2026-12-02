@@ -171,6 +171,17 @@ def rampa(base_lab, pal_lab, excluir, frio=np.radians(320), calido=np.radians(75
     return sombra, b, luz, osc
 
 
+def rampa_forzada(base_lab, frio=np.radians(320), calido=np.radians(75), giro=np.radians(28), oscuro=0.62):
+    """Colores (OKLab) de la rampa de una zona con color FIJO (`colores_zona`): (sombra, base, luz, oscuro), con las mismas reglas que
+    `rampa` (sombra: L*0.82-0.02 hacia frio; luz: L+0.09; oscuro: L*`oscuro`, 0.62 por defecto) pero generando los colores en vez de buscarlos en la paleta."""
+    L, c, h = _lch(np.asarray(base_lab)[None])
+    L, c, h = float(L[0]), float(c[0]), float(h[0])
+    def mk(L2, c2, h2):
+        return _desde_lch(np.array(max(L2, 0.05)), np.array(c2), np.array(h2))
+    return (mk(L * 0.82 - 0.02, c, _hacia(h, frio, giro)), np.asarray(base_lab, float), mk(min(L + 0.09, 0.97), c, _hacia(h, calido, giro * 0.1)),
+            mk(L * oscuro, c * 0.9 * min(1.0, oscuro / 0.62), _hacia(h, frio, giro)))   # oscuro < 0.62: tambien baja el croma (casi negro)
+
+
 def tablas_zonas(zonas_lab, pesos, pal_lab, idx_osc, conc_lab=None, desc_oscuros=0.15):
     """Para cada zona: indice base (color de paleta mas cercano al color medio de la zona) y su rampa.
     Si hay un concepto (`conc_lab`, pixeles OKLab) los colores de las zonas se escalan (L, a, b) por el factor que lleva la

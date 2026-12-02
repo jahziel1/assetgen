@@ -3,6 +3,7 @@
 config.yaml (ver ejemplos/config_global.yaml):
     tope_mensual_usd: 20            # opcional: pide confirmacion si el gasto del mes + la estimacion lo supera
     blender: /Applications/Blender 5.3.app/Contents/MacOS/Blender      # opcional (tambien variable BLENDER o 'blender' en el PATH)
+    godot: /Applications/Godot.app/Contents/MacOS/Godot      # opcional (tambien variable GODOT o 'godot' en el PATH): importa el proyecto demo de sprites
     quaternius:
       ual1: /ruta/a/UAL1_Standard.glb      # pack Universal Animation Library (CC0, no se redistribuye)
       animales: /ruta/a/Ultimate Animated Animals   # carpeta del pack (con glTF/Wolf.gltf ...), o un mapa nombre: ruta
@@ -15,6 +16,7 @@ from .yamlmini import leer
 
 RUTA = os.environ.get("ASSETGEN_CONFIG") or os.path.expanduser("~/.config/assetgen/config.yaml")
 BLENDER_MAC = "/Applications/Blender 5.3.app/Contents/MacOS/Blender"
+GODOT_MAC = "/Applications/Godot.app/Contents/MacOS/Godot"
 
 
 def ruta_global():
@@ -47,6 +49,15 @@ def blender_exe():
         if c and os.path.exists(os.path.expanduser(c)):
             return os.path.expanduser(c)
     raise SystemExit("No encuentro Blender: define 'blender:' en ~/.config/assetgen/config.yaml o la variable BLENDER")
+
+
+def godot_exe():
+    """Godot 4 (config `godot:`, variable GODOT, `godot` en el PATH o la app de macOS) o None si no esta (no es obligatorio)."""
+    cfg = cargar()
+    for c in (os.environ.get("GODOT"), cfg.get("godot"), shutil.which("godot"), GODOT_MAC):
+        if c and os.path.exists(os.path.expanduser(c)):
+            return os.path.expanduser(c)
+    return None
 
 
 def ual1():

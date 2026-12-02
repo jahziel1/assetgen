@@ -30,6 +30,10 @@ Argumentos:
                            e islas pequenas (< --zonas-isla, fraccion de vertices, defecto 0.004) absorbidas por la zona vecina. Guarda
                            el id por vertice (atributo INT `zona`), por cara (atributo FLOAT de cara `zona_cara` = id*4/255, lo lee
                            render_sprites.py --pases) y la tabla de zonas (color medio) en la propiedad de escena `zonas` (JSON).
+  --zonas-pintadas         las zonas son los COLORES PLANOS de la textura (modelo con la textura pintada a proposito, uno por zona): los
+                           K mas pobladas y separados (> 0.025 en OKLab; los vertices de borde no crean zonas), SIN suavizado, filtro de moda ni islas (sobreviven ojos y detalles de pocos
+                           vertices). Usar con `--suavizado 0 --bloque 1`. `--zonas-colores #hex,#hex,...` da los colores exactos pintados (recomendado: una
+                           zona de pocos vertices, p. ej. el interior de las orejas, no sobrevive a la deteccion automatica).
   --zonas-rig              zonas SEMANTICAS (con --zonas K como presupuesto total): combina el color con los pesos del rig. Cada vertice
                            toma la region de su hueso dominante (semantica_rig.py: cabeza, cuerno, ala, cola, brazo, pierna, tronco,
                            deducidas de la geometria del rig, sin nombres de hueso) y el color se agrupa DENTRO de cada region, asi que
@@ -438,6 +442,34 @@ def zonas_por_region(lz, region, k):
     return zid, base
 
 
+def zonas_pintadas(lab, k, colores=None, radio=0.05):
+    """Zonas = colores planos de la textura: se agrupan los colores (OKLab redondeado a 1e-3) de mas a menos poblados; un color nuevo es centro de zona
+    si esta a mas de `radio` de los centros ya elegidos (los vertices de borde, mezcla de dos colores, no crean zonas); maximo K.
+    Cada vertice va al centro mas cercano. Devuelve (id (N,) por tamano, medias OKLab (K,3), conteos)."""
+    if colores:        # colores exactos de las zonas pintadas (`--zonas-colores`): robusto con zonas de pocos vertices
+        cen = C.srgb_a_oklab(np.array([[int(h[i:i + 2], 16) for i in (1, 3, 5)] for h in colores], float) / 255.0)
+    else:
+        q = np.round(lab * 1000).astype(np.int64)
+        claves, inv, cnt = np.unique(q, axis=0, return_inverse=True, return_counts=True)
+        cen = []
+        for i in np.argsort(-cnt):
+            c = claves[i] / 1000.0
+            if all(np.linalg.norm(c - x) > radio for x in cen):
+                cen.append(c)
+                if len(cen) >= k:
+                    break
+        cen = np.array(cen)
+    zid = C.asignar(lab, cen)
+    cen = np.array([lab[zid == i].mean(0) if (zid == i).any() else cen[i] for i in range(len(cen))])
+    cuentas = np.bincount(zid, minlength=len(cen))
+    orden = [z for z in np.argsort(-cuentas) if cuentas[z] > 0]
+    remap = np.full(len(cen), -1)
+    for i, z in enumerate(orden):
+        remap[z] = i
+    zid = remap[zid]
+    return zid, np.array([lab[zid == i].mean(0) for i in range(len(orden))]), np.bincount(zid, minlength=len(orden))
+
+
 def segmentar_zonas(lab, tris, k, suav, isla_frac, region=None):
     """Zonas planas de color por vertice. Devuelve (id (N,), medias OKLab (K,3) por zona, conteos).
     Con `region` (N,) las zonas se calculan dentro de cada region (ver zonas_por_region)."""
@@ -597,6 +629,8 @@ def main():
     ap.add_argument("--zonas-suavizado", type=int, default=12)
     ap.add_argument("--zonas-isla", type=float, default=0.004)
     ap.add_argument("--zonas-rig", action="store_true")
+    ap.add_argument("--zonas-pintadas", action="store_true")
+    ap.add_argument("--zonas-colores", default=None)
     ap.add_argument("--crudo", action="store_true")
     ap.add_argument("--reporte", default=None)
     args = C.args_tras_guiones(ap)
@@ -695,7 +729,10 @@ def main():
             if sem is not None:
                 reg_v, nom_reg = region_por_vertice(nuevo, mesh, sem, nt_)
                 print("   regiones (vertices):", {nom_reg[i]: int((reg_v == i).sum()) for i in range(len(nom_reg))})
-            zid, medias, cnts = segmentar_zonas(lab_suave, nt_, args.zonas, args.zonas_suavizado, args.zonas_isla, reg_v)
+            if args.zonas_pintadas:
+                zid, medias, cnts = zonas_pintadas(lab_suave, args.zonas, args.zonas_colores.split(",") if args.zonas_colores else None)
+            else:
+                zid, medias, cnts = segmentar_zonas(lab_suave, nt_, args.zonas, args.zonas_suavizado, args.zonas_isla, reg_v)
             for nm in ("zona", "zona_cara"):
                 if nm in mesh.attributes:
                     mesh.attributes.remove(mesh.attributes[nm])

@@ -57,6 +57,13 @@ def cmd_editar(args):
     c = _candidatas(args, min_gb=40, solo48=True)
     seg = segundos_estimados(pend, int(plan.get("steps", 8)), float(plan.get("true_cfg", 1.0)), (w * h) / (768 * 1328))
     _revisar_presupuesto(args, c, seg)
+    # El apagado de seguridad nunca debe ser menor que lo estimado (+30 % y 20 min de arranque/pesos): si lo es, el pod se apaga
+    # a mitad del plan. Paso real del 2026-11-30: estimacion 133 min con --max-min 110 -> 144 imagenes perdidas.
+    max_min = max(int(args.max_min), int(seg / 60.0 * 1.3) + 20)
+    if max_min != int(args.max_min):
+        log(f"editar: apagado de seguridad subido de {args.max_min} a {max_min} min (estimacion {seg / 60.0:.0f} min)")
+    lote = max(1, int(getattr(args, "lote", 0) or 24))
+    tandas = [pend[i:i + lote] for i in range(0, len(pend), lote)]
     if args.dry_run:
         log("dry-run: candidatas " + ", ".join(f"{n} ${pr:.2f}" for _, n, pr, _ in c))
         return 0
@@ -68,22 +75,37 @@ def cmd_editar(args):
             dst = os.path.join(stage, r)
             os.makedirs(os.path.dirname(dst) or stage, exist_ok=True)
             shutil.copy(os.path.join(entrada, r), dst)
-        with open(os.path.join(stage, "plan.json"), "w") as f:
-            json.dump(dict(plan, jobs=pend), f, indent=1, ensure_ascii=False)
-        tops = sorted({r.split("/")[0] for r in refs}) + ["plan.json"]
-        with Sesion("editar", IMG_IMAGEN, c, max(args.disco, 100), out, max_min=args.max_min, presupuesto=args.presupuesto,
+        # El plan va en tandas de `lote` trabajos y cada tanda se descarga al terminar: si el pod se cae o se apaga,
+        # lo ya generado queda en OUT y la siguiente corrida solo hace lo que falta.
+        nombres = []
+        for k, t in enumerate(tandas):
+            nombre = f"plan_{k:03d}.json"
+            with open(os.path.join(stage, nombre), "w") as f:
+                json.dump(dict(plan, jobs=t), f, indent=1, ensure_ascii=False)
+            nombres.append(nombre)
+        tops = sorted({r.split("/")[0] for r in refs}) + nombres
+        with Sesion("editar", IMG_IMAGEN, c, max(args.disco, 100), out, max_min=max_min, presupuesto=args.presupuesto,
                     espera_ssh=args.timeout_arranque * 60, comando=f"editar n={len(pend)}") as s:
             s.subir(stage, tops, "/root/in")
             s.subir_archivo(os.path.join(RAIZ_REPO, "scripts", "gen_concepto.py"), "/root/gen_concepto.py")
             s.subir_archivo(os.path.join(RAIZ_REPO, "scripts", "prepare_weights.sh"), "/root/prepare_weights.sh")
             log("descargando pesos (prepare_weights.sh qwen_edit)")
             s.ssh("bash /root/prepare_weights.sh qwen_edit")
-            s.ssh(f"mkdir -p /root/out/editar && cd /root && {VENV}/bin/python /root/gen_concepto.py /root/in/plan.json "
-                  f"--in /root/in --out /root/out/editar")
-            s.bajar("/root/out/editar", bajado)
-        for f in os.listdir(bajado):
-            if f.endswith(".png") or f == "stats.json":
-                shutil.move(os.path.join(bajado, f), os.path.join(out, f))
+            hechas = 0
+            for k, nombre in enumerate(nombres):
+                rem = f"/root/out/editar/t{k:03d}"
+                s.ssh(f"mkdir -p {rem} && cd /root && {VENV}/bin/python /root/gen_concepto.py /root/in/{nombre} "
+                      f"--in /root/in --out {rem}")
+                local = os.path.join(bajado, f"t{k:03d}")
+                os.makedirs(local, exist_ok=True)
+                s.bajar(rem, local)
+                for f in os.listdir(local):
+                    if f.endswith(".png"):
+                        shutil.move(os.path.join(local, f), os.path.join(out, f))
+                        hechas += 1
+                    elif f == "stats.json":
+                        shutil.move(os.path.join(local, f), os.path.join(out, f"stats_t{k:03d}.json"))
+                log(f"editar: tanda {k + 1}/{len(nombres)} descargada ({hechas}/{len(pend)} imagenes en {out})")
     finally:
         shutil.rmtree(stage, ignore_errors=True)
         shutil.rmtree(bajado, ignore_errors=True)
